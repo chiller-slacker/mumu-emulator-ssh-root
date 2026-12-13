@@ -1,0 +1,153 @@
+把 MuMu 模拟器当成一台 Linux 机器来用
+========================================
+
+仓库里有两份文档：
+
+  MuMu模拟器SSH全权限通道-AI复现指南.md   给 AI 照着执行的手册，带验证项
+  本文件                                    给人看的，把流程和道理说清楚
+
+整条通道是这样的：
+
+  主机 ──ssh(18022)──> adb forward ──> 模拟器里的 Termux sshd(8022) ──> su ──> root shell
+
+最后的效果：在主机终端敲一句 ssh mumu，进去就是 root，可以直接 ls /data/data、翻别应用的数据库、
+改系统配置，跟登一台 Linux 服务器差不多。
+
+
+为什么要绕这么一圈
+------------------
+
+MuMu 跑在 NAT 网络里，模拟器自己的 IP 一般是 10.0.2.x，主机根本连不过去，
+所以得用 adb 做一条端口转发，把主机的端口接到模拟器内部。
+
+Android 系统本身没有 sshd，得在模拟器里装个 Termux，用它带的 OpenSSH 补上这个能力。
+
+Termux 的 sshd 是以普通应用身份跑的（u0_a53 这种），登录进去也只是个普通应用用户。
+想直接拿 root，就靠 sshd 的 ForceCommand：不管你是交互登录还是跑单条命令，
+都先过一道脚本，脚本里用 su 提权，再把被 su 清掉的环境变量补回去。
+
+
+一、模拟器这边先就位
+--------------------
+
+MuMu 12.x 以上，新建一个 Android 11/13/15 的实例，CPU 给 4 核、内存 4G 以上。
+实例设置里把 ROOT 权限打开，否则后面 su 直接报 not found。
+
+模拟器的 adb 端口每个实例不一样，不要去猜 7555，用安装目录里的 mumu-cli 读：
+
+  "D:\Program Files\Netease\MuMu\nx_main\mumu-cli.exe" info --vmindex all
+
+输出 JSON 里的 adb_port 就是，然后 adb connect 127.0.0.1:<adb_port>，
+adb devices 里能看到 device 就可以往下走。
+
+
+二、模拟器里装 Termux
+---------------------
+
+Google Play 上那个 Termux 早就不更新了，新系统装了也跑不起来，去 F-Droid 下：
+
+  https://f-droid.org/packages/com.termux/
+
+装完打开一次，等屏幕出现 ~ $ 提示符，再执行 pkg update。
+国外源慢的话换清华源，手册 3.4 节里有那条 sed 命令。
+
+顺手记一下 Termux 的 uid：
+
+  adb shell "pm list packages -U | grep termux"
+
+输出类似 uid:10153，那么它的用户名就是 u0_a53，后面 ssh config 里的 User 要填这个，
+不是 root，填错就是登录后发现自己还是普通用户。
+
+
+三、Termux 里把 sshd 配好
+--------------------------
+
+  pkg install openssh -y
+
+主机上生成一对密钥（这个在主机执行，不在 Termux）：
+
+  ssh-keygen -t ed25519 -f ~/.ssh/mumu_ed25519 -N ""
+
+公钥弄进 Termux 最稳的办法是走 adb push：
+
+  adb push ~/.ssh/mumu_ed25519.pub /sdcard/mumu.pub
+
+然后在 Termux 里：
+
+  mkdir -p ~/.ssh
+  cat /sdcard/mumu.pub >> ~/.ssh/authorized_keys
+  chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys
+  rm /sdcard/mumu.pub
+
+接着建提权脚本 $PREFIX/bin/root-shell，内容就是拿绝对路径的 su 起一个 shell，
+并把 PATH、HOME、PREFIX 重新导一遍。脚本全文在手册 4.4 节，直接复制就行。
+
+再写 sshd 配置，不要改主配置文件，放到 sshd_config.d 下面，OpenSSH 升级不会把它冲掉：
+
+  $PREFIX/etc/ssh/sshd_config.d/00-mumu.conf
+
+七行配置里有两行不能省：StrictModes no（Termux 家目录是 700，不改就一直 publickey 被拒），
+和 ForceCommand 指向 root-shell 的绝对路径。
+
+改完跑 sshd -T 看一眼生效值，没报错就 pkill sshd; sshd 重启一下。
+
+
+四、主机这边接上
+----------------
+
+  adb forward tcp:18022 tcp:8022
+
+用 18022 不用 8022，是因为主机上 8022 经常被别的 SSH 占着。数字随便，两边对得上就行。
+
+写 ~/.ssh/config，加一段：
+
+  Host mumu
+    HostName 127.0.0.1
+    Port 18022
+    User u0_a53
+    IdentityFile C:/Users/你的用户名/.ssh/mumu_ed25519
+    IdentitiesOnly yes
+    StrictHostKeyChecking accept-new
+
+The Windows 路径要用正斜杠，反斜杠会解析失败。
+
+然后：
+
+  ssh mumu 'id'
+
+看到 uid=0(root) 就成了。显示 u0_a53 是提权脚本没生效，显示 Permission denied 是公钥没写对，
+显示 Connection refused 是转发没建或者 sshd 没起来。
+
+
+五、进去之后能干的事
+--------------------
+
+  ssh mumu                                    交互式 root shell
+  ssh mumu 'su -c "pm list packages -3"'     跑单条命令
+  ssh mumu 'su -c "cat /data/data/com.xxx/databases/main.db"' > main.db
+  type main.db | ssh mumu 'su -c "cat > /data/data/com.xxx/databases/main.db"'
+
+但 /sdcard 读不了，报 Permission denied。Android 11 以后 /sdcard 是 FUSE 挂的，
+权限归 MediaProvider 管，root 的 SELinux 域不在白名单里。传文件还是走 adb push / adb pull。
+
+
+六、模拟器重启以后
+------------------
+
+重启会丢两样东西：sshd 停了，adb forward 没了。
+
+想省事就在 Termux 里再装个 Termux:Boot，装完手动点开一次（不点一次不会注册开机广播），
+然后在 ~/.termux/boot/ 里放个启动 sshd 的脚本，模拟器开机自己把 sshd 拉起来。
+
+forward 没法自愈，主机上存一个 bat 或者 sh，一条 adb forward 补回去就行，
+手册第 8 节给了两个现成的脚本。
+
+
+七、几句提醒
+------------
+
+这条通道等于把模拟器的 root 全开了，别在别人的机器上做，也别把 adb 端口报到公网。
+密码登录已经关了，私钥、authorized_keys 权限都是 600，这几个不要改。
+生产设备上不要开这条路。
+
+另外这套只在模拟器里玩。真机虽然也能这么搭，但上面登的是你自己的手机，风险不一样。
